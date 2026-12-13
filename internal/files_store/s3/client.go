@@ -59,6 +59,8 @@ const (
 	minCopyPartSize = 512 << 20
 	maxCopyParts    = 10000
 
+	// writeIDKey is the user metadata naming the write that created an object.
+	writeIDKey                  = "write-id"
 	stagingDeleteMaxRetries     = 3
 	stagingDeleteInitialBackoff = 100 * time.Millisecond
 	stagingDeleteMaxBackoff     = time.Second
@@ -239,10 +241,12 @@ func (c *Client) Store(ctx context.Context, fileName, folderName string, fileSiz
 		LineLimit: lineNumLimit,
 	}
 
+	writeID := uuid.NewString()
 	_, err = c.uploader.Upload(ctx, &s3.PutObjectInput{
-		Bucket: aws.String(c.bucket),
-		Key:    aws.String(key),
-		Body:   countingReader,
+		Bucket:   aws.String(c.bucket),
+		Key:      aws.String(key),
+		Body:     countingReader,
+		Metadata: map[string]string{writeIDKey: writeID},
 		// Conditional create: fail instead of overwriting an object that
 		// appeared after the HeadObject check, so the create-only contract
 		// holds even when two writers race. (Multipart uploads do not
@@ -250,7 +254,7 @@ func (c *Client) Store(ctx context.Context, fileName, folderName string, fileSiz
 		// are single JSONL lines, far below the manager's part size.)
 		IfNoneMatch: aws.String("*"),
 	})
-	if err != nil {
+	if err != nil && !wrote(ctx, c.s3Client, c.bucket, key, writeID) {
 		// This SDK version surfaces the 412 only as an error code, not a
 		// typed error.
 		var apiErr smithy.APIError
@@ -314,6 +318,7 @@ func (c *Client) OpenStream(ctx context.Context, fileName, folderName string) (a
 		bucket:      c.bucket,
 		key:         key,
 		stagingKey:  stagingKey,
+		writeID:     uuid.NewString(),
 		bufferLimit: publishBufferLimit,
 		minPartSize: minCopyPartSize,
 	}
@@ -346,6 +351,7 @@ type s3StreamWriter struct {
 	bucket     string
 	key        string
 	stagingKey string
+	writeID    string
 	bytes      int64
 	// bufferLimit and minPartSize are publishBufferLimit and
 	// minCopyPartSize; fields so tests can exercise the multipart publish
@@ -421,9 +427,10 @@ func (w *s3StreamWriter) publish(ctx context.Context) (*api.BatchFileMetadata, e
 		Key:           aws.String(w.key),
 		Body:          bytes.NewReader(buf),
 		ContentLength: aws.Int64(size),
+		Metadata:      map[string]string{writeIDKey: w.writeID},
 		IfNoneMatch:   aws.String("*"),
 	})
-	if err != nil {
+	if err != nil && !wrote(ctx, w.s3Client, w.bucket, w.key, w.writeID) {
 		if isPreconditionFailed(err) {
 			return nil, w.lostPublish()
 		}
@@ -454,8 +461,9 @@ func (w *s3StreamWriter) publishMultipart(ctx context.Context) (*api.BatchFileMe
 	size := aws.ToInt64(head.ContentLength)
 
 	created, err := w.s3Client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
-		Bucket: aws.String(w.bucket),
-		Key:    aws.String(w.key),
+		Bucket:   aws.String(w.bucket),
+		Key:      aws.String(w.key),
+		Metadata: map[string]string{writeIDKey: w.writeID},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create multipart upload %s: %w", w.key, err)
@@ -517,7 +525,7 @@ func (w *s3StreamWriter) publishMultipart(ctx context.Context) (*api.BatchFileMe
 		MultipartUpload: &types.CompletedMultipartUpload{Parts: parts},
 		IfNoneMatch:     aws.String("*"),
 	})
-	if err != nil {
+	if err != nil && !wrote(ctx, w.s3Client, w.bucket, w.key, w.writeID) {
 		if isPreconditionFailed(err) {
 			return nil, w.lostPublish()
 		}
@@ -551,6 +559,18 @@ func lastModifiedOrNow(t *time.Time) time.Time {
 		return time.Now()
 	}
 	return *t
+}
+
+// wrote reports whether the object at key was created by the write that
+// carried writeID. A create-only write can be stored and still return an
+// error: when its reply is lost the SDK sends it again, and the store answers
+// the resend with 412.
+func wrote(ctx context.Context, client s3API, bucket, key, writeID string) bool {
+	head, err := client.HeadObject(ctx, &s3.HeadObjectInput{
+		Bucket: aws.String(bucket),
+		Key:    aws.String(key),
+	})
+	return err == nil && head.Metadata[writeIDKey] == writeID
 }
 
 // isPreconditionFailed reports whether err is the 412 of a conditional

@@ -73,16 +73,23 @@ type mockS3Client struct {
 	// last AbortMultipartUpload received.
 	abortCtxErr   error
 	abortDeadline time.Time
+	// beforeCreate runs ahead of a create-only write, standing in for a
+	// writer that gets there first. replyErr is returned after such a write
+	// has been stored, standing in for a lost reply.
+	beforeCreate func(key string)
+	replyErr     error
 }
 
 type mockUpload struct {
-	key   string
-	parts map[int32][]byte
+	key      string
+	parts    map[int32][]byte
+	metadata map[string]string
 }
 
 type mockObject struct {
 	data        []byte
 	lastModTime time.Time
+	metadata    map[string]string
 }
 
 type mockUploader struct {
@@ -114,6 +121,10 @@ func (m *mockUploader) Upload(ctx context.Context, params *s3.PutObjectInput, _ 
 	if m.uploadErr != nil {
 		return nil, m.uploadErr
 	}
+	conditional := aws.ToString(params.IfNoneMatch) == "*"
+	if conditional && m.s3Client.beforeCreate != nil {
+		m.s3Client.beforeCreate(*params.Key)
+	}
 	// Read the body concurrently so a cancelled context interrupts the
 	// upload, matching the real uploader's behavior.
 	type readResult struct {
@@ -133,9 +144,16 @@ func (m *mockUploader) Upload(ctx context.Context, params *s3.PutObjectInput, _ 
 		if r.err != nil {
 			return nil, r.err
 		}
+		if _, exists := m.s3Client.objects[*params.Key]; exists && conditional {
+			return nil, &smithy.GenericAPIError{Code: "PreconditionFailed", Message: "object already exists"}
+		}
 		m.s3Client.objects[*params.Key] = mockObject{
 			data:        r.data,
 			lastModTime: time.Now(),
+			metadata:    params.Metadata,
+		}
+		if conditional && m.s3Client.replyErr != nil {
+			return nil, m.s3Client.replyErr
 		}
 		return &manager.UploadOutput{}, nil
 	}
@@ -159,7 +177,11 @@ func (m *mockS3Client) GetObject(_ context.Context, params *s3.GetObjectInput, _
 func (m *mockS3Client) PutObject(_ context.Context, params *s3.PutObjectInput, _ ...func(*s3.Options)) (*s3.PutObjectOutput, error) {
 	m.putCalls++
 	_, m.lastPutBodySeekable = params.Body.(io.ReadSeeker)
-	if params.IfNoneMatch != nil && *params.IfNoneMatch == "*" {
+	conditional := aws.ToString(params.IfNoneMatch) == "*"
+	if conditional {
+		if m.beforeCreate != nil {
+			m.beforeCreate(*params.Key)
+		}
 		if _, exists := m.objects[*params.Key]; exists {
 			return nil, &smithy.GenericAPIError{Code: "PreconditionFailed", Message: "object already exists"}
 		}
@@ -168,7 +190,10 @@ func (m *mockS3Client) PutObject(_ context.Context, params *s3.PutObjectInput, _
 	if err != nil {
 		return nil, err
 	}
-	m.objects[*params.Key] = mockObject{data: data, lastModTime: time.Now()}
+	m.objects[*params.Key] = mockObject{data: data, lastModTime: time.Now(), metadata: params.Metadata}
+	if conditional && m.replyErr != nil {
+		return nil, m.replyErr
+	}
 	return &s3.PutObjectOutput{}, nil
 }
 
@@ -184,6 +209,7 @@ func (m *mockS3Client) HeadObject(_ context.Context, params *s3.HeadObjectInput,
 	return &s3.HeadObjectOutput{
 		ContentLength: aws.Int64(int64(len(obj.data))),
 		LastModified:  aws.Time(obj.lastModTime),
+		Metadata:      obj.metadata,
 	}, nil
 }
 
@@ -237,7 +263,7 @@ func (m *mockS3Client) ListObjectsV2(_ context.Context, params *s3.ListObjectsV2
 func (m *mockS3Client) CreateMultipartUpload(_ context.Context, params *s3.CreateMultipartUploadInput, _ ...func(*s3.Options)) (*s3.CreateMultipartUploadOutput, error) {
 	m.nextUploadID++
 	id := strconv.Itoa(m.nextUploadID)
-	m.uploads[id] = &mockUpload{key: *params.Key, parts: make(map[int32][]byte)}
+	m.uploads[id] = &mockUpload{key: *params.Key, parts: make(map[int32][]byte), metadata: params.Metadata}
 	return &s3.CreateMultipartUploadOutput{UploadId: aws.String(id)}, nil
 }
 
@@ -280,6 +306,9 @@ func (m *mockS3Client) CompleteMultipartUpload(_ context.Context, params *s3.Com
 		return nil, &types.NoSuchUpload{}
 	}
 	if aws.ToString(params.IfNoneMatch) == "*" {
+		if m.beforeCreate != nil {
+			m.beforeCreate(*params.Key)
+		}
 		if _, exists := m.objects[*params.Key]; exists {
 			return nil, &smithy.GenericAPIError{Code: "PreconditionFailed", Message: "object already exists"}
 		}
@@ -294,8 +323,11 @@ func (m *mockS3Client) CompleteMultipartUpload(_ context.Context, params *s3.Com
 		}
 		data = append(data, upload.parts[*part.PartNumber]...)
 	}
-	m.objects[upload.key] = mockObject{data: data, lastModTime: time.Now()}
+	m.objects[upload.key] = mockObject{data: data, lastModTime: time.Now(), metadata: upload.metadata}
 	delete(m.uploads, *params.UploadId)
+	if m.replyErr != nil {
+		return nil, m.replyErr
+	}
 	return &s3.CompleteMultipartUploadOutput{}, nil
 }
 
@@ -1336,4 +1368,84 @@ func TestOpenStream_AbortAfterFailedCommitDoesNotHang(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Abort blocked after Commit consumed the result channel")
 	}
+}
+
+// TestCreateOnlyWriteWithLostReply covers each create-only write: one that was
+// stored but answered with an error succeeded, one beaten by another writer
+// did not.
+func TestCreateOnlyWriteWithLostReply(t *testing.T) {
+	const content = "line one\nline two\n"
+
+	writes := []struct {
+		name  string
+		write func(c *Client) error
+	}{
+		{name: "Store", write: func(c *Client) error {
+			_, err := c.Store(context.Background(), "out.jsonl", "tenant", 0, 0, strings.NewReader(content))
+			return err
+		}},
+		{name: "stream commit", write: func(c *Client) error {
+			return commitStream(c, 0, content)
+		}},
+		{name: "multipart stream commit", write: func(c *Client) error {
+			return commitStream(c, 4, content)
+		}},
+	}
+	// A resend of a stored PUT is answered 412; with every reply lost the
+	// caller sees the transport error instead.
+	replies := []error{
+		&smithy.GenericAPIError{Code: "PreconditionFailed", Message: "object already exists"},
+		io.ErrUnexpectedEOF,
+	}
+
+	for _, w := range writes {
+		t.Run(w.name, func(t *testing.T) {
+			for _, reply := range replies {
+				mock := newMockS3Client()
+				mock.replyErr = reply
+				if err := w.write(newTestClient(mock)); err != nil {
+					t.Fatalf("stored write answered %v: got error %v, want success", reply, err)
+				}
+				if len(mock.objects) != 1 {
+					t.Fatalf("got %d objects, want only the destination", len(mock.objects))
+				}
+				for key, obj := range mock.objects {
+					if string(obj.data) != content {
+						t.Fatalf("object %s holds %q, want %q", key, obj.data, content)
+					}
+				}
+			}
+
+			mock := newMockS3Client()
+			var rivalKey string
+			mock.beforeCreate = func(key string) {
+				rivalKey = key
+				mock.objects[key] = mockObject{data: []byte("rival"), lastModTime: time.Now()}
+			}
+			if err := w.write(newTestClient(mock)); !errors.Is(err, api.ErrFileExists) {
+				t.Fatalf("write beaten by another writer: got %v, want ErrFileExists", err)
+			}
+			if got := string(mock.objects[rivalKey].data); got != "rival" {
+				t.Fatalf("the other writer's object holds %q, want it untouched", got)
+			}
+		})
+	}
+}
+
+// commitStream writes content through a stream; a bufferLimit above zero
+// forces the multipart publish.
+func commitStream(c *Client, bufferLimit int64, content string) error {
+	writer, err := c.OpenStream(context.Background(), "out.jsonl", "tenant")
+	if err != nil {
+		return err
+	}
+	if bufferLimit > 0 {
+		stream := writer.(*s3StreamWriter)
+		stream.bufferLimit, stream.minPartSize = bufferLimit, bufferLimit
+	}
+	if _, err := io.WriteString(writer, content); err != nil {
+		return err
+	}
+	_, err = writer.Commit(context.Background())
+	return err
 }
